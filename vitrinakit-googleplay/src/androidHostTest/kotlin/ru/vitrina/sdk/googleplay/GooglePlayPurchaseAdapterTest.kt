@@ -8,9 +8,12 @@ package ru.vitrina.sdk.googleplay
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -20,6 +23,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.coroutines.CoroutineContext
 import ru.vitrina.sdk.purchase.VitrinaKitAdapterPurchaseResult
+import ru.vitrina.sdk.purchase.VitrinaKitPurchaseCapability
+import ru.vitrina.sdk.purchase.VitrinaKitPurchaseCapability.GOOGLE_PLAY
+import ru.vitrina.sdk.purchase.VitrinaKitPurchaseCapability.YOOKASSA_HOSTED
 import ru.vitrina.sdk.purchase.VitrinaKitPurchaseInstruction
 import ru.vitrina.sdk.purchase.VitrinaKitPurchaseResumeData
 import ru.vitrina.sdk.purchase.VitrinaKitStorePrice
@@ -29,9 +35,310 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class GooglePlayPurchaseAdapterTest {
+    @Test
+    fun onlySuccessfulOfficialMarketCodesResolve() {
+        assertEquals(YOOKASSA_HOSTED, billingCapability(BillingResponseCode.OK, "RU"))
+        for (market in listOf("CA", "JP", "BR", "GB")) {
+            assertEquals(GOOGLE_PLAY, billingCapability(BillingResponseCode.OK, market))
+        }
+        for (invalid in listOf(null, "", " ", "ru", "Ru", " US", "RU ", "RUS", "ZZ", "XX", "12")) {
+            assertNull(billingCapability(BillingResponseCode.OK, invalid))
+        }
+        for (error in BillingResponseCode.entries.filterNot { it == BillingResponseCode.OK }) {
+            assertNull(billingCapability(error, "RU"))
+            assertNull(billingCapability(error, "US"))
+        }
+    }
+
+    @Test
+    fun configurationIsFreshAndTimeoutOrProviderErrorNeverReusesAnEarlierDecision() = runTest {
+        val gateway = FakeBillingGateway(emptyList())
+        val adapter = adapter(gateway)
+        var calls = 0
+        gateway.config = {
+            when (++calls) {
+                1 -> GOOGLE_PLAY
+                2 -> awaitCancellation()
+                3 -> error("Unavailable")
+                else -> YOOKASSA_HOSTED
+            }
+        }
+
+        assertEquals(GOOGLE_PLAY, adapter.resolveBillingCapability())
+        assertNull(adapter.resolveBillingCapability())
+        assertTrue(testScheduler.currentTime in 1..10_000L)
+        assertNull(adapter.resolveBillingCapability())
+        assertEquals(YOOKASSA_HOSTED, adapter.resolveBillingCapability())
+        assertEquals(GOOGLE_PLAY, adapter.capability)
+        assertEquals(4, calls)
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    @Test
+    fun failedSetupDoesNotRetryForConfigurationOrRequestItOnADisconnectedClient() = runTest {
+        val gateway = FakeBillingGateway(
+            products = emptyList(),
+            connectCodes = ArrayDeque(listOf(BillingResponseCode.SERVICE_DISCONNECTED, BillingResponseCode.OK)),
+        )
+        val adapter = adapter(gateway)
+        assertNull(adapter.resolveBillingCapability())
+        gateway.config = { GOOGLE_PLAY }
+        assertEquals(GOOGLE_PLAY, adapter.resolveBillingCapability())
+    }
+
+    @Test
+    fun cancelledConfigurationPropagatesAndDoesNotBlockRecovery() = runTest {
+        val gateway = FakeBillingGateway(emptyList())
+        gateway.purchases = listOf(purchasedPurchase(TOKEN_ONE))
+        gateway.config = { awaitCancellation() }
+        val adapter = adapter(gateway)
+        var returned = false
+        val lookup = async {
+            adapter.resolveBillingCapability()
+            returned = true
+        }
+        runCurrent()
+        assertEquals(TOKEN_ONE, proofValue(adapter.queryRestorablePurchases().single()))
+        lookup.cancelAndJoin()
+        assertFalse(returned)
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun supersededOrClosedConfigurationCannotReturnAStaleCapability() = runTest {
+        val first = FakeBillingGateway(emptyList())
+        val next = FakeBillingGateway(emptyList())
+        val gateways = ArrayDeque(listOf(first, next))
+        val adapter = GooglePlayPurchaseAdapter(
+            packageName = PACKAGE_NAME,
+            activityHandleProvider = { null },
+            gatewayFactory = { gateways.removeFirst() },
+            launchDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        val stale = CompletableDeferred<VitrinaKitPurchaseCapability>()
+        first.config = { stale.await() }
+        val old = async { adapter.resolveBillingCapability() }
+        runCurrent()
+        first.config = { YOOKASSA_HOSTED }
+        assertEquals(YOOKASSA_HOSTED, adapter.resolveBillingCapability())
+        stale.complete(GOOGLE_PLAY)
+        assertNull(old.await())
+
+        val pending = CompletableDeferred<VitrinaKitPurchaseCapability>()
+        first.config = { pending.await() }
+        val closed = async { adapter.resolveBillingCapability() }
+        runCurrent()
+        adapter.close()
+        next.config = { GOOGLE_PLAY }
+        assertEquals(GOOGLE_PLAY, adapter.resolveBillingCapability())
+        pending.complete(YOOKASSA_HOSTED)
+        assertNull(closed.await())
+    }
+
+    @Test
+    fun guardedLaunchRechecksAfterPriceRefreshAndKeepsPendingWhenPolicyChangesAfterLaunch() = runTest {
+        val gateway = FakeBillingGateway(listOf(pricedProduct()))
+        var allowed = true
+        var priceQueriesAtConfig = -1
+        gateway.config = {
+            priceQueriesAtConfig = gateway.productQueries.size
+            GOOGLE_PLAY
+        }
+        val adapter = guardedAdapter(gateway) { allowed }
+        assertEquals(GOOGLE_PLAY, adapter.resolveBillingCapability())
+        adapter.queryStorePrices(listOf(storeRef()))
+        val purchase = async { adapter.present(instruction()) }
+        runCurrent()
+        assertEquals(2, priceQueriesAtConfig)
+        assertEquals("base-token", gateway.launches.single().offerToken)
+        allowed = false
+        gateway.emit(BillingPurchaseUpdate(BillingResponseCode.OK, listOf(pending(TOKEN_ONE))))
+        assertIs<VitrinaKitAdapterPurchaseResult.Pending>(purchase.await())
+    }
+
+    @Test
+    fun changedUnknownOrTimedOutLaunchConfigurationBlocksSaleAndInvalidatesPrices() = runTest {
+        val denied: List<suspend () -> VitrinaKitPurchaseCapability?> = listOf(
+            { YOOKASSA_HOSTED }, { null }, { awaitCancellation() }, { error("Unavailable") },
+        )
+        for (decision in denied) {
+            val gateway = FakeBillingGateway(listOf(pricedProduct()), launchCode = BillingResponseCode.USER_CANCELED)
+            val adapter = guardedAdapter(gateway)
+            gateway.config = { GOOGLE_PLAY }
+            assertEquals(GOOGLE_PLAY, adapter.resolveBillingCapability())
+            adapter.queryStorePrices(listOf(storeRef()))
+            gateway.config = decision
+            assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+            gateway.config = { GOOGLE_PLAY }
+            assertEquals(GOOGLE_PLAY, adapter.resolveBillingCapability())
+            assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+            assertTrue(gateway.launches.isEmpty())
+        }
+    }
+
+    @Test
+    fun priceQueryFinishingAfterMarketChangeCannotRestoreTheOldPrice() = runTest {
+        val gateway = FakeBillingGateway(listOf(pricedProduct()), launchCode = BillingResponseCode.USER_CANCELED)
+        val adapter = guardedAdapter(gateway)
+        val release = CompletableDeferred<Unit>()
+        gateway.beforeProductQuery = { release.await() }
+        val prices = async { adapter.queryStorePrices(listOf(storeRef())) }
+        runCurrent()
+        gateway.config = { YOOKASSA_HOSTED }
+        assertEquals(YOOKASSA_HOSTED, adapter.resolveBillingCapability())
+        gateway.config = { GOOGLE_PLAY }
+        assertEquals(GOOGLE_PLAY, adapter.resolveBillingCapability())
+        release.complete(Unit)
+        assertIs<VitrinaKitStorePriceQuery.Failure>(prices.await())
+        assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    @Test
+    fun guardedLaunchRequiresTheSameUsablePriceForTheExactBasePlan() = runTest {
+        val product = pricedProduct()
+        val offer = product.offers.single()
+        val gateway = FakeBillingGateway(listOf(product), launchCode = BillingResponseCode.USER_CANCELED)
+        gateway.config = { GOOGLE_PLAY }
+        val adapter = guardedAdapter(gateway)
+        assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+        for (changed in listOf(
+            offer.copy(price = null),
+            offer.copy(price = VitrinaKitStorePrice("\$4.99", 4_990_000L, "CAD")),
+            offer.copy(price = VitrinaKitStorePrice("\$5.99", 5_990_000L, "USD")),
+            offer.copy(offerToken = ""),
+            offer.copy(basePlanId = "yearly"),
+        )) {
+            gateway.products = listOf(product)
+            adapter.queryStorePrices(listOf(storeRef()))
+            gateway.products = listOf(product.copy(offers = listOf(changed)))
+            assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+        }
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    @Test
+    fun livePolicyIsCheckedAfterConfigurationEvenWhenThePriceAndMarketStillMatch() = runTest {
+        val gateway = FakeBillingGateway(listOf(pricedProduct()), launchCode = BillingResponseCode.USER_CANCELED)
+        var allowed = true
+        val adapter = guardedAdapter(gateway) { allowed }
+        val release = CompletableDeferred<Unit>()
+        gateway.config = { release.await(); GOOGLE_PLAY }
+        adapter.queryStorePrices(listOf(storeRef()))
+        val purchase = async { adapter.present(instruction()) }
+        runCurrent()
+        allowed = false
+        release.complete(Unit)
+        assertIs<VitrinaKitAdapterPurchaseResult.Failure>(purchase.await())
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    @Test
+    fun cancellationDuringLaunchConfigurationDoesNotStartBillingOrPreventRecovery() = runTest {
+        val gateway = FakeBillingGateway(listOf(pricedProduct()))
+        val adapter = guardedAdapter(gateway)
+        val entered = CompletableDeferred<Unit>()
+        gateway.config = {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        adapter.queryStorePrices(listOf(storeRef()))
+        val purchase = async { adapter.present(instruction()) }
+        entered.await()
+        purchase.cancelAndJoin()
+        gateway.purchases = listOf(purchasedPurchase(TOKEN_ONE))
+        assertIs<VitrinaKitAdapterPurchaseResult.ProofReady>(adapter.recover(instruction(), null))
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    @Test
+    fun disconnectDuringLaunchConfigurationRejectsALatePositiveAnswerAndClearsPrices() = runTest {
+        val gateway = FakeBillingGateway(listOf(pricedProduct()), launchCode = BillingResponseCode.USER_CANCELED)
+        val adapter = guardedAdapter(gateway)
+        val release = CompletableDeferred<Unit>()
+        gateway.config = { release.await(); GOOGLE_PLAY }
+        adapter.queryStorePrices(listOf(storeRef()))
+        val purchase = async { adapter.present(instruction()) }
+        runCurrent()
+        gateway.emit(BillingPurchaseUpdate(BillingResponseCode.SERVICE_DISCONNECTED, emptyList()))
+        release.complete(Unit)
+        assertIs<VitrinaKitAdapterPurchaseResult.Failure>(purchase.await())
+        assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    @Test
+    fun closeAtTheLastPolicyCheckCannotLaunchOrReuseAPriceOnTheNextClient() = runTest {
+        val first = FakeBillingGateway(listOf(pricedProduct()), launchCode = BillingResponseCode.USER_CANCELED)
+        val next = FakeBillingGateway(listOf(pricedProduct()), launchCode = BillingResponseCode.USER_CANCELED)
+        val gateways = ArrayDeque(listOf(first, next))
+        first.config = { GOOGLE_PLAY }
+        next.config = { GOOGLE_PLAY }
+        lateinit var adapter: GooglePlayPurchaseAdapter
+        adapter = GooglePlayPurchaseAdapter(
+            packageName = PACKAGE_NAME,
+            activityHandleProvider = { BillingActivityHandle(ActivityMarker) },
+            gatewayFactory = { gateways.removeFirst() },
+            launchDispatcher = StandardTestDispatcher(testScheduler),
+            isSaleAllowed = {
+                if (first.closeCount == 0) adapter.close()
+                true
+            },
+        )
+        adapter.queryStorePrices(listOf(storeRef()))
+        assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+        assertTrue(first.launches.isEmpty())
+        assertIs<VitrinaKitAdapterPurchaseResult.Failure>(adapter.present(instruction()))
+        assertTrue(next.launches.isEmpty())
+        adapter.queryStorePrices(listOf(storeRef()))
+        assertIs<VitrinaKitAdapterPurchaseResult.Cancelled>(adapter.present(instruction()))
+        assertEquals(1, next.launches.size)
+    }
+
+    @Test
+    fun guardedRecoveryDoesNotNeedASalePolicyPriceOrBillingConfiguration() = runTest {
+        val gateway = FakeBillingGateway(emptyList())
+        val adapter = guardedAdapter(gateway) { throw AssertionError("Policy queried during recovery") }
+        gateway.purchases = listOf(pendingPurchase(TOKEN_ONE))
+        val pending = assertIs<VitrinaKitAdapterPurchaseResult.Pending>(adapter.present(instruction()))
+        gateway.purchases = listOf(purchasedPurchase(TOKEN_ONE))
+        assertIs<VitrinaKitAdapterPurchaseResult.ProofReady>(adapter.resume(instruction(), pending.resumeData))
+        assertIs<VitrinaKitAdapterPurchaseResult.ProofReady>(adapter.recover(instruction(), pending.resumeData))
+        assertEquals(TOKEN_ONE, proofValue(adapter.queryRestorablePurchases().single()))
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    @Test
+    fun recoveryDuringRecheckOwnsThePendingPurchaseEvenIfTheMarketChanges() = runTest {
+        val gateway = FakeBillingGateway(listOf(pricedProduct()))
+        val adapter = guardedAdapter(gateway)
+        val release = CompletableDeferred<Unit>()
+        gateway.config = { release.await(); YOOKASSA_HOSTED }
+        adapter.queryStorePrices(listOf(storeRef()))
+        val purchase = async { adapter.present(instruction()) }
+        runCurrent()
+        gateway.purchases = listOf(pendingPurchase(TOKEN_ONE))
+        assertNull(adapter.recover(instruction(), null))
+        release.complete(Unit)
+        assertIs<VitrinaKitAdapterPurchaseResult.Pending>(purchase.await())
+        assertTrue(gateway.launches.isEmpty())
+    }
+
+    private fun TestScope.guardedAdapter(
+        gateway: FakeBillingGateway,
+        allowed: () -> Boolean = { true },
+    ) = GooglePlayPurchaseAdapter(
+        packageName = PACKAGE_NAME,
+        activityHandleProvider = { BillingActivityHandle(ActivityMarker) },
+        gatewayFactory = { gateway },
+        launchDispatcher = StandardTestDispatcher(testScheduler),
+        isSaleAllowed = allowed,
+    )
+
     @Test
     fun priceQueryCannotReplaceDetailsSelectedForPendingLaunch() = runTest {
         val gateway = FakeBillingGateway(products = listOf(pricedProduct()))
@@ -1050,6 +1357,8 @@ private class FakeBillingGateway(
     private val beforePurchaseQuery: suspend (Int) -> Unit = {},
     private val productQueryCodes: ArrayDeque<BillingResponseCode> = ArrayDeque(listOf(BillingResponseCode.OK)),
 ) : GooglePlayBillingGateway {
+    var config: suspend () -> VitrinaKitPurchaseCapability? = { throw AssertionError("Unexpected config query") }
+    var beforeProductQuery: suspend () -> Unit = {}
     var purchases: List<BillingPurchase> = emptyList()
     val productQueries = mutableListOf<String>()
     val launches = mutableListOf<BillingFlowRequest>()
@@ -1069,8 +1378,11 @@ private class FakeBillingGateway(
         return if (connectCodes.size > 1) connectCodes.removeFirst() else connectCodes.first()
     }
 
+    override suspend fun queryBillingCapability(): VitrinaKitPurchaseCapability? = config()
+
     override suspend fun queryProductDetails(productId: String): BillingQueryResult<BillingProduct> {
         productQueries += productId
+        beforeProductQuery()
         val response = if (productQueryCodes.size > 1) productQueryCodes.removeFirst() else productQueryCodes.first()
         if (response == BillingResponseCode.OK) products.forEach { cachedProducts[it.productId] = it }
         return BillingQueryResult(response, products)

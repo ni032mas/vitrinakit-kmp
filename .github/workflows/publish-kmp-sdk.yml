@@ -15,7 +15,7 @@ permissions:
 jobs:
   publish:
     name: Publish VitrinaKit KMP SDK
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
 
     steps:

@@ -6,18 +6,23 @@ import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
 import com.android.billingclient.api.BillingFlowParams
 import com.android.billingclient.api.BillingResult
+import com.android.billingclient.api.GetBillingConfigParams
 import com.android.billingclient.api.PendingPurchasesParams
 import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.PurchasesUpdatedListener
 import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
+import ru.vitrina.sdk.purchase.VitrinaKitPurchaseCapability
 import ru.vitrina.sdk.purchase.VitrinaKitStorePrice
 
 internal enum class BillingResponseCode(val providerCode: Int) {
@@ -56,7 +61,10 @@ internal data class BillingOffer(
 internal data class BillingProduct(
     val productId: String,
     val offers: List<BillingOffer>,
-)
+    val details: ProductDetails? = null,
+) {
+    override fun toString(): String = "BillingProduct(productId=$productId, offers=$offers)"
+}
 
 internal class BillingPurchase(
     val productIds: List<String>,
@@ -84,16 +92,29 @@ internal data class BillingFlowRequest(
     val offerToken: String,
     val obfuscatedAccountId: String,
     val obfuscatedProfileId: String,
+    val details: ProductDetails?,
 ) {
     override fun toString(): String =
         "BillingFlowRequest(productId=$productId, offerToken=<redacted>, " +
             "obfuscatedAccountId=<redacted>, obfuscatedProfileId=<redacted>)"
 }
 
+private val isoMarkets = Locale.getISOCountries().toSet()
+
+internal fun billingCapability(responseCode: BillingResponseCode, market: String?): VitrinaKitPurchaseCapability? =
+    when {
+        responseCode != BillingResponseCode.OK -> null
+        market == "RU" -> VitrinaKitPurchaseCapability.YOOKASSA_HOSTED
+        market in isoMarkets -> VitrinaKitPurchaseCapability.GOOGLE_PLAY
+        else -> null
+    }
+
 internal interface GooglePlayBillingGateway {
     fun setPurchaseUpdateListener(listener: ((BillingPurchaseUpdate) -> Unit)?)
 
     suspend fun connect(): BillingResponseCode
+
+    suspend fun queryBillingCapability(): VitrinaKitPurchaseCapability?
 
     suspend fun queryProductDetails(productId: String): BillingQueryResult<BillingProduct>
 
@@ -110,6 +131,18 @@ internal class BillingClientConnection(
     private val delayOperation: suspend (Long) -> Unit = { duration -> delay(duration) },
 ) {
     private val connectionMutex = Mutex()
+
+    // One deadline for setup and a single configuration read. Recovery need not wait for the callback.
+    suspend fun resolveBillingCapability(): VitrinaKitPurchaseCapability? = try {
+        withTimeoutOrNull(BillingConfigTimeoutMillis) {
+            val ready = connectionMutex.withLock { gateway.connect() == BillingResponseCode.OK }
+            if (ready) gateway.queryBillingCapability() else null
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: RuntimeException) {
+        null
+    }
 
     suspend fun connect(): BillingResponseCode = connectionMutex.withLock {
         var response = gateway.connect()
@@ -157,13 +190,14 @@ internal class BillingClientConnection(
     }
 
     private companion object {
+        const val BillingConfigTimeoutMillis = 5_000L
         val DefaultRetryDelaysMillis = listOf(100L, 250L, 500L)
     }
 }
 
 internal class RealGooglePlayBillingGateway(context: Context) : GooglePlayBillingGateway {
+    @Volatile
     private var purchaseUpdateListener: ((BillingPurchaseUpdate) -> Unit)? = null
-    private val productDetailsById = mutableMapOf<String, ProductDetails>()
     private val billingClient: BillingClient = BillingClient.newBuilder(context.applicationContext)
         .setListener(
             PurchasesUpdatedListener { result, purchases ->
@@ -212,6 +246,19 @@ internal class RealGooglePlayBillingGateway(context: Context) : GooglePlayBillin
         }
     }
 
+    override suspend fun queryBillingCapability(): VitrinaKitPurchaseCapability? =
+        suspendCancellableCoroutine { continuation ->
+            billingClient.getBillingConfigAsync(GetBillingConfigParams.newBuilder().build()) { result, config ->
+                if (!continuation.isActive) return@getBillingConfigAsync
+                val capability = if (billingClient.isReady) {
+                    billingCapability(result.responseCode.toDomain(), config?.countryCode)
+                } else {
+                    null
+                }
+                continuation.resumeIfActive(capability)
+            }
+        }
+
     override suspend fun queryProductDetails(productId: String): BillingQueryResult<BillingProduct> =
         suspendCancellableCoroutine { continuation ->
             val product = QueryProductDetailsParams.Product.newBuilder()
@@ -223,9 +270,6 @@ internal class RealGooglePlayBillingGateway(context: Context) : GooglePlayBillin
                 .build()
             billingClient.queryProductDetailsAsync(params) { result, detailsResult ->
                 val details = detailsResult.productDetailsList
-                details.forEach { productDetails ->
-                    productDetailsById[productDetails.productId] = productDetails
-                }
                 continuation.resumeIfActive(
                     BillingQueryResult(
                         responseCode = result.responseCode.toDomain(),
@@ -255,8 +299,7 @@ internal class RealGooglePlayBillingGateway(context: Context) : GooglePlayBillin
         request: BillingFlowRequest,
     ): BillingResponseCode {
         val androidActivity = activity.value as? Activity ?: return BillingResponseCode.DEVELOPER_ERROR
-        val productDetails = productDetailsById[request.productId]
-            ?: return BillingResponseCode.ITEM_UNAVAILABLE
+        val productDetails = request.details ?: return BillingResponseCode.ITEM_UNAVAILABLE
         val productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
             .setProductDetails(productDetails)
             .setOfferToken(request.offerToken)
@@ -271,7 +314,6 @@ internal class RealGooglePlayBillingGateway(context: Context) : GooglePlayBillin
 
     override fun close() {
         purchaseUpdateListener = null
-        productDetailsById.clear()
         billingClient.endConnection()
     }
 }
@@ -306,6 +348,7 @@ private fun Int.toDomain(): BillingResponseCode = when (this) {
 
 private fun ProductDetails.toDomain(): BillingProduct = BillingProduct(
     productId = productId,
+    details = this,
     offers = subscriptionOfferDetails.orEmpty().map { offer ->
         BillingOffer(
             basePlanId = offer.basePlanId,

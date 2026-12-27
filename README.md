@@ -5,9 +5,8 @@ checkout, Google Play Billing, and RuStore Pay adapters.
 
 ## Release candidate
 
-Current release candidate: `0.1.0-rc.7`. The source and local release artifacts
-are ready for validation; publishing remains a separate, explicitly approved
-release operation.
+Current release candidate: `0.1.0-rc.21`. Publishing remains a separate,
+explicitly approved release operation.
 
 ## Requirements
 
@@ -34,20 +33,20 @@ repositories {
 }
 ```
 
-Every application artifact installs the core plus exactly one adapter. For a
-single-provider Android application, use one valid dependency block such as:
+Register exactly one adapter per SDK configuration. For a single-provider
+Android application, use one valid dependency block such as:
 
 ```kotlin
 dependencies {
-    implementation("ru.vitrina:vitrinakit-kmp-sdk:0.1.0-rc.7")
-    implementation("ru.vitrina:vitrinakit-googleplay:0.1.0-rc.7")
+    implementation("ru.vitrina:vitrinakit-kmp-sdk:0.1.0-rc.21")
+    implementation("ru.vitrina:vitrinakit-googleplay:0.1.0-rc.21")
 }
 ```
 
 Use `vitrinakit-rustore` instead of the hosted or Google Play artifact in a
-build that is distributed through RuStore. Do not package multiple adapters in
-one artifact. Development coordinates append `-dev` to each artifact ID and
-use the development VitrinaKit API compiled into the SDK.
+build that is distributed through RuStore. Development coordinates append
+`-dev` to each artifact ID and use the development VitrinaKit API compiled
+into the SDK.
 
 For separate Google Play and hosted application variants, declare the flavors
 before using their generated dependency configurations:
@@ -62,9 +61,9 @@ android {
 }
 
 dependencies {
-    implementation("ru.vitrina:vitrinakit-kmp-sdk:0.1.0-rc.7")
-    "globalImplementation"("ru.vitrina:vitrinakit-googleplay:0.1.0-rc.7")
-    "ruImplementation"("ru.vitrina:vitrinakit-hosted:0.1.0-rc.7")
+    implementation("ru.vitrina:vitrinakit-kmp-sdk:0.1.0-rc.21")
+    "globalImplementation"("ru.vitrina:vitrinakit-googleplay:0.1.0-rc.21")
+    "ruImplementation"("ru.vitrina:vitrinakit-hosted:0.1.0-rc.21")
 }
 ```
 
@@ -180,8 +179,9 @@ log identity values, provider evidence, checkout URLs, or provider payloads.
 - [RC 0.1.0-rc.7 API compatibility report](docs/api-compatibility-0.1.0-rc.7.md)
 - [Executable Android flavor sample](samples/android-flavors)
 
-Runtime country, locale, SIM, IP address, or device language never changes the
-billing provider. Provider selection is a build/composition decision.
+The core never switches adapters automatically. Android applications can use
+[Google Play billing configuration and guarded launches](docs/purchases.md#guarded-google-play-launches)
+to check the current store capability without guessing from device settings.
 
 ## Verify
 
@@ -196,7 +196,7 @@ the core and hosted XCFrameworks, and scan for secrets.
 
 Production dry-run artifacts are written below `build/repository`. For example,
 the core root publication is
-`build/repository/ru/vitrina/vitrinakit-kmp-sdk/0.1.0-rc.7/`. Run with
+`build/repository/ru/vitrina/vitrinakit-kmp-sdk/0.1.0-rc.21/`. Run with
 `-PvitrinaKitPublication=development` to verify the `-dev` artifact family.
 
 ## Development workflow

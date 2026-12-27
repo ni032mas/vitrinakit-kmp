@@ -1,5 +1,25 @@
 # VitrinaKit KMP SDK Changelog
 
+## 0.1.0-rc.21
+
+### Added
+
+- `GooglePlayPurchaseAdapter.resolveBillingCapability()` reads the current
+  Google Play billing configuration. It returns `YOOKASSA_HOSTED` for Russia,
+  `GOOGLE_PLAY` for other valid ISO markets, or `null` when unavailable. The
+  adapter does not store, log or forward the billing country.
+- The new `GooglePlayPurchaseAdapter(context, activityProvider, isSaleAllowed)`
+  overload checks the latest quoted base-plan price against fresh product
+  details, reads the billing configuration again and checks the application's
+  live policy before opening Google Play. A failed check blocks new sales
+  without blocking pending purchases, restore or recovery.
+
+### Compatibility
+
+- The two-argument constructor retains its existing launch behavior.
+  No changes to the server API, adapter registration or provider selection
+  in the core SDK.
+
 ## 0.1.0-rc.20
 
 ### Added
@@ -470,13 +490,13 @@ Release candidate for the Adapty-style VitrinaKit mobile SDK facade.
 
 ## 0.1.0-rc.2
 
-Compatibility release candidate for LitoFit mobile integration.
+Compatibility release candidate for mobile integrations.
 
 ### Changed
 
-- Build SDK artifacts with Kotlin `2.3.20` so LitoFit's current Kotlin/Native
-  compiler can consume iOS KLIB artifacts without ABI incompatibility.
-- Align coroutine dependencies with the LitoFit mobile stack.
+- Build SDK artifacts with Kotlin `2.3.20` for Kotlin/Native compatibility
+  when consuming iOS KLIB artifacts.
+- Align coroutine dependencies with the supported Kotlin toolchain.
 
 ### Release Channel
 
@@ -485,7 +505,7 @@ Compatibility release candidate for LitoFit mobile integration.
 
 ## 0.1.0-rc.1
 
-First LitoFit release candidate.
+First SDK release candidate.
 
 ### Added
 

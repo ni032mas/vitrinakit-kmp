@@ -5,6 +5,7 @@ package ru.vitrina.sdk.googleplay
 import android.content.Context
 import java.security.MessageDigest
 import java.util.WeakHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +44,7 @@ class GooglePlayPurchaseAdapter internal constructor(
     private val launchDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val foregroundQueryIntervalMillis: Long = DefaultForegroundQueryIntervalMillis,
     private val clockMillis: () -> Long = { System.nanoTime() / NanosPerMillisecond },
+    private val isSaleAllowed: (() -> Boolean)? = null,
 ) : VitrinaKitPurchaseAdapter {
     /**
      * Creates a Google Play adapter backed by BillingClient 9.1.0.
@@ -53,18 +55,37 @@ class GooglePlayPurchaseAdapter internal constructor(
     constructor(
         context: Context,
         activityProvider: GooglePlayActivityProvider,
+    ) : this(activityProvider, context.applicationContext, null)
+
+    /**
+     * Enables guarded launches. A new sale requires a matching price from the latest store price
+     * query, fresh Google Play eligibility and a live application check. Recovery is unaffected.
+     *
+     * @param context Android context used only through its application context.
+     * @param activityProvider Supplies a resumed activity only at launch time.
+     * @param isSaleAllowed Non-blocking main-thread check that the original sale is still allowed
+     * for the same account, foreground session and current application policy.
+     */
+    constructor(
+        context: Context,
+        activityProvider: GooglePlayActivityProvider,
+        isSaleAllowed: () -> Boolean,
+    ) : this(activityProvider, context.applicationContext, isSaleAllowed)
+
+    private constructor(
+        provider: GooglePlayActivityProvider,
+        application: Context,
+        guard: (() -> Boolean)?,
     ) : this(
-        packageName = context.applicationContext.packageName,
-        activityHandleProvider = {
-            activityProvider.currentActivity()?.let(::BillingActivityHandle)
-        },
-        gatewayFactory = { RealGooglePlayBillingGateway(context = context.applicationContext) },
+        packageName = application.packageName,
+        activityHandleProvider = { provider.currentActivity()?.let(::BillingActivityHandle) },
+        gatewayFactory = { RealGooglePlayBillingGateway(context = application) },
+        isSaleAllowed = guard,
     )
 
     /** Google Play capability registered with the provider-neutral core. */
     override val capability: VitrinaKitPurchaseCapability = VitrinaKitPurchaseCapability.GOOGLE_PLAY
 
-    private val presentationMutex = Mutex()
     private val recoveryStateLock = Any()
     private val proofFingerprints = WeakHashMap<ru.vitrina.sdk.purchase.VitrinaKitProviderProof, String>()
     private val acceptedProofFingerprints = mutableSetOf<String>()
@@ -72,41 +93,91 @@ class GooglePlayPurchaseAdapter internal constructor(
     private var activeWaiter: ActivePurchaseWaiter? = null
     private var billingResources: BillingResources? = createResources()
 
+    /**
+     * Reads Google Play's current billing configuration without opening UI or storing the result.
+     * Returns [VitrinaKitPurchaseCapability.YOOKASSA_HOSTED] for Russia,
+     * [VitrinaKitPurchaseCapability.GOOGLE_PLAY] for other valid ISO markets, or `null` when
+     * unavailable, superseded or timed out. Cancellation propagates. This does not change the
+     * registered adapter or authorize a sale.
+     */
+    suspend fun resolveBillingCapability(): VitrinaKitPurchaseCapability? =
+        resources().resolveCurrentCapability()
+
+    private suspend fun BillingResources.resolveCurrentCapability(): VitrinaKitPurchaseCapability? {
+        val request = synchronized(recoveryStateLock) {
+            if (billingResources !== this) return null
+            ++configRevision
+        }
+        var result: VitrinaKitPurchaseCapability? = null
+        try {
+            result = connection.resolveBillingCapability()
+        } finally {
+            synchronized(recoveryStateLock) {
+                if (configRevision == request && result != VitrinaKitPurchaseCapability.GOOGLE_PLAY) {
+                    invalidatePrices()
+                }
+            }
+        }
+        return synchronized(recoveryStateLock) {
+            result.takeIf { billingResources === this && configRevision == request }
+        }
+    }
+
     /** Returns recurring base-plan prices verbatim, without launching billing UI. */
     override suspend fun queryStorePrices(
         products: List<VitrinaKitStoreProductRef>,
+    ): VitrinaKitStorePriceQuery = resources().queryPrices(products)
+
+    private suspend fun BillingResources.queryPrices(
+        products: List<VitrinaKitStoreProductRef>,
     ): VitrinaKitStorePriceQuery = presentationMutex.withLock {
-        // Both operations share native ProductDetails cached for the selected checkout offer.
-        val prices = mutableMapOf<VitrinaKitStoreProductRef, VitrinaKitStorePrice>()
-        val connection = resources().connection
-        for ((productId, references) in products.groupBy { it.productId }) {
-            val result = connection.queryProductDetails(productId = productId)
-            if (result.responseCode != BillingResponseCode.OK) {
-                return@withLock VitrinaKitStorePriceQuery.Failure(
-                    adapterError(
-                        responseCode = result.responseCode,
-                        message = "Google Play store prices are unavailable.",
-                    ),
-                )
+        val revision = synchronized(recoveryStateLock) {
+            if (billingResources !== this) return@withLock priceFailure(BillingResponseCode.SERVICE_DISCONNECTED)
+            invalidatePrices()
+            priceRevision
+        }
+        val prices = buildMap {
+            for ((productId, references) in products.groupBy { it.productId }) {
+                val result = connection.queryProductDetails(productId = productId)
+                if (result.responseCode != BillingResponseCode.OK) {
+                    return@withLock priceFailure(result.responseCode)
+                }
+                val product = result.values.singleOrNull { it.productId == productId } ?: continue
+                for (reference in references) {
+                    val basePlanId = reference.priceId ?: continue
+                    val offer = selectBasePlanOffer(product = product, basePlanId = basePlanId) ?: continue
+                    val price = offer.price ?: continue
+                    if (isSaleAllowed != null && !offer.hasUsablePrice()) continue
+                    put(reference, price)
+                }
             }
-            val product = result.values.singleOrNull { it.productId == productId } ?: continue
-            for (reference in references) {
-                val basePlanId = reference.priceId ?: continue
-                val price = selectBasePlanOffer(product = product, basePlanId = basePlanId)?.price ?: continue
-                prices[reference] = price
+        }
+        synchronized(recoveryStateLock) {
+            if (billingResources !== this || (isSaleAllowed != null && priceRevision != revision)) {
+                return@withLock priceFailure(BillingResponseCode.SERVICE_DISCONNECTED)
             }
+            if (isSaleAllowed != null) quotedPrices = prices
         }
         VitrinaKitStorePriceQuery.Priced(prices)
     }
 
+    private fun priceFailure(responseCode: BillingResponseCode) = VitrinaKitStorePriceQuery.Failure(
+        adapterError(responseCode, "Google Play store prices are unavailable."),
+    )
+
     /** Presents a fresh server instruction or recovers an already visible matching purchase. */
     override suspend fun present(
         instruction: VitrinaKitPurchaseInstruction,
+    ): VitrinaKitAdapterPurchaseResult = resources().presentPurchase(instruction)
+
+    private suspend fun BillingResources.presentPurchase(
+        instruction: VitrinaKitPurchaseInstruction,
     ): VitrinaKitAdapterPurchaseResult = presentationMutex.withLock {
         validateInstruction(instruction)?.let { failure -> return@withLock failure }
-        recoverForInstruction(instruction)?.let { recovered -> return@withLock recovered }
+        if (synchronized(recoveryStateLock) { billingResources !== this }) return@withLock disconnected()
+        recoverForInstruction(instruction, connection = connection)?.let { recovered -> return@withLock recovered }
 
-        val productResult = resources().connection.queryProductDetails(productId = instruction.productId)
+        val productResult = connection.queryProductDetails(productId = instruction.productId)
         if (productResult.responseCode != BillingResponseCode.OK) {
             return@withLock failure(
                 responseCode = productResult.responseCode,
@@ -130,6 +201,19 @@ class GooglePlayPurchaseAdapter internal constructor(
                 message = "The Google Play base plan is unavailable or ambiguous.",
             )
 
+        if (isSaleAllowed != null) {
+            val ref = VitrinaKitStoreProductRef(instruction.productId, basePlanId)
+            synchronized(recoveryStateLock) {
+                if (!offer.hasUsablePrice() || quotedPrices[ref] != offer.price) {
+                    invalidatePrices()
+                    return@withLock failure(
+                        responseCode = BillingResponseCode.ITEM_UNAVAILABLE,
+                        message = "The Google Play price is unavailable or has changed.",
+                    )
+                }
+            }
+        }
+
         val waiter = ActivePurchaseWaiter(
             attemptReference = instruction.attemptReference,
             productId = instruction.productId,
@@ -137,11 +221,14 @@ class GooglePlayPurchaseAdapter internal constructor(
             emptyOkCallback = CompletableDeferred(),
         )
         synchronized(recoveryStateLock) {
+            if (billingResources !== this) return@withLock disconnected()
             activeWaiter = waiter
         }
         try {
             val launchCode = launchBillingFlow(
+                waiter = waiter,
                 request = BillingFlowRequest(
+                    details = product.details,
                     productId = instruction.productId,
                     offerToken = offer.offerToken,
                     obfuscatedAccountId = instruction.accountBinding,
@@ -154,7 +241,7 @@ class GooglePlayPurchaseAdapter internal constructor(
 
             if (launchCode != BillingResponseCode.OK) {
                 if (launchCode == BillingResponseCode.ITEM_ALREADY_OWNED) {
-                    recoverForInstruction(instruction)?.let { recovered -> return@withLock recovered }
+                    recoverForInstruction(instruction, connection = connection)?.let { return@withLock it }
                 }
                 return@withLock mapResponse(
                     responseCode = launchCode,
@@ -265,6 +352,7 @@ class GooglePlayPurchaseAdapter internal constructor(
             lastForegroundQuery = null
             val waiter = activeWaiter.also { activeWaiter = null }
             val resources = billingResources.also { billingResources = null }
+            resources?.invalidatePrices()
             waiter to resources
         }
         waiter?.result?.complete(
@@ -280,6 +368,7 @@ class GooglePlayPurchaseAdapter internal constructor(
     private suspend fun recoverForInstruction(
         instruction: VitrinaKitPurchaseInstruction,
         completeActiveWaiter: Boolean = false,
+        connection: BillingClientConnection = resources().connection,
     ): VitrinaKitAdapterPurchaseResult? {
         val claimedWaiter = if (completeActiveWaiter) {
             synchronized(recoveryStateLock) {
@@ -291,7 +380,7 @@ class GooglePlayPurchaseAdapter internal constructor(
         } else {
             null
         }
-        val query = resources().connection.queryPurchases()
+        val query = connection.queryPurchases()
         if (query.responseCode != BillingResponseCode.OK) {
             return failure(
                 responseCode = query.responseCode,
@@ -360,8 +449,15 @@ class GooglePlayPurchaseAdapter internal constructor(
             .distinctBy { purchase -> purchase.purchaseToken }
     }
 
-    private fun handlePurchaseUpdate(update: BillingPurchaseUpdate) {
-        val waiter = synchronized(recoveryStateLock) { activeWaiter } ?: return
+    private fun handlePurchaseUpdate(source: BillingResources, update: BillingPurchaseUpdate) {
+        val waiter = synchronized(recoveryStateLock) {
+            if (billingResources !== source) return
+            if (update.responseCode == BillingResponseCode.SERVICE_DISCONNECTED) {
+                source.configRevision++
+                source.invalidatePrices()
+            }
+            activeWaiter
+        } ?: return
         if (waiter.result.isCompleted) {
             return
         }
@@ -506,23 +602,53 @@ class GooglePlayPurchaseAdapter internal constructor(
         tokenFingerprint(purchase.purchaseToken) in acceptedProofFingerprints
     }
 
-    private suspend fun launchBillingFlow(request: BillingFlowRequest): BillingResponseCode? =
-        withContext(launchDispatcher) {
-            val activity = activityHandleProvider() ?: return@withContext null
-            resources().connection.launch(activity = activity, request = request)
+    private fun disconnected() = failure(
+        responseCode = BillingResponseCode.SERVICE_DISCONNECTED,
+        message = "The Google Play connection has changed.",
+    )
+
+    private suspend fun BillingResources.launchBillingFlow(
+        waiter: ActivePurchaseWaiter,
+        request: BillingFlowRequest,
+    ): BillingResponseCode? = withContext(launchDispatcher) {
+        val guard = isSaleAllowed
+        val eligible = guard == null || resolveCurrentCapability() == VitrinaKitPurchaseCapability.GOOGLE_PLAY
+        val activity = if (eligible) activityHandleProvider() else null
+        val allowed = eligible && (guard == null || guard.allowsLaunch())
+        val context = currentCoroutineContext()
+        // The last identity check and the synchronous launch must be atomic with respect to close().
+        synchronized(recoveryStateLock) {
+            context.ensureActive()
+            when {
+                billingResources !== this@launchBillingFlow || activeWaiter !== waiter ->
+                    BillingResponseCode.SERVICE_DISCONNECTED
+                waiter.result.isCompleted -> BillingResponseCode.OK
+                !allowed || (guard != null && quotedPrices.isEmpty()) -> {
+                    invalidatePrices()
+                    BillingResponseCode.BILLING_UNAVAILABLE
+                }
+                activity == null -> null
+                else -> connection.launch(activity = activity, request = request)
+            }
         }
+    }
+
+    private fun (() -> Boolean).allowsLaunch(): Boolean = try {
+        invoke()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: RuntimeException) {
+        false
+    }
 
     private fun resources(): BillingResources = synchronized(recoveryStateLock) {
         billingResources ?: createResources().also { created -> billingResources = created }
     }
 
     private fun createResources(): BillingResources {
-        val gateway = gatewayFactory()
-        gateway.setPurchaseUpdateListener(::handlePurchaseUpdate)
-        return BillingResources(
-            gateway = gateway,
-            connection = BillingClientConnection(gateway = gateway),
-        )
+        val resources = BillingResources(gatewayFactory())
+        resources.gateway.setPurchaseUpdateListener { update -> handlePurchaseUpdate(resources, update) }
+        return resources
     }
 
     private companion object {
@@ -544,10 +670,24 @@ private sealed interface PurchaseWaitSignal {
     data object EmptyOk : PurchaseWaitSignal
 }
 
-private data class BillingResources(
-    val gateway: GooglePlayBillingGateway,
-    val connection: BillingClientConnection,
-)
+private class BillingResources(val gateway: GooglePlayBillingGateway) {
+    val connection = BillingClientConnection(gateway)
+    val presentationMutex = Mutex()
+
+    // Protected by recoveryStateLock. No provider configuration or native product details are cached.
+    var configRevision = 0L
+    var priceRevision = 0L
+    var quotedPrices = emptyMap<VitrinaKitStoreProductRef, VitrinaKitStorePrice>()
+
+    fun invalidatePrices() {
+        priceRevision++
+        quotedPrices = emptyMap()
+    }
+}
+
+private fun BillingOffer.hasUsablePrice(): Boolean =
+    offerToken.isNotBlank() && price != null && price.formattedPrice.isNotBlank() &&
+        price.currencyCode.isNotBlank() && price.amountMicros > 0
 
 private data class ForegroundQuery(
     val attemptReference: String,

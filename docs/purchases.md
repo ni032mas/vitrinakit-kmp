@@ -11,9 +11,9 @@ val purchase = VitrinaKit.purchase(paywall.products.first())
 val restore = VitrinaKit.restorePurchases()
 ```
 
-Install the core plus exactly one provider adapter in each application artifact.
-Provider selection belongs to build variants and composition roots. Runtime
-country, locale, SIM, IP address, or device language must never switch billing.
+Register exactly one provider adapter per SDK configuration. Provider selection
+belongs to the application composition root. Never infer eligibility from locale,
+SIM, IP address or device language.
 
 ## Store prices before purchase
 
@@ -100,8 +100,8 @@ missed callback without reopening provider UI.
 
 ## Google Play Billing
 
-Use `vitrinakit-googleplay`. RC 0.1.0-rc.7 integrates Google Play Billing
-Library 9.1.0 and requires Android API 23 or newer.
+Use `vitrinakit-googleplay`. It integrates Google Play Billing Library 9.1.0 and
+requires Android API 23 or newer.
 
 Construct the adapter in the Android composition root. Supply a resumed
 `Activity` only at launch time:
@@ -127,6 +127,50 @@ Google Play Console and VitrinaKit before sandbox testing. The adapter resolves
 fresh product details immediately before presentation. It does not validate,
 acknowledge, consume, or grant access on device. See the official
 [Google Play Billing integration guide](https://developer.android.com/google/play/billing/integrate).
+
+### Guarded Google Play launches
+
+The two-argument constructor keeps the existing single-provider behavior.
+To recheck eligibility at launch, supply a live, non-blocking policy check:
+
+```kotlin
+val adapter = GooglePlayPurchaseAdapter(
+    context = applicationContext,
+    activityProvider = GooglePlayActivityProvider { resumedActivityOrNull() },
+    isSaleAllowed = { salePolicy.isCurrentAndEnabled() },
+)
+
+val capability = adapter.resolveBillingCapability()
+```
+
+Each call reads `BillingConfig` on the same connection used for prices and
+purchases. The SDK maps the result immediately, without storing, logging or
+sending the billing country. The result is a routing hint, not authorization:
+
+- `YOOKASSA_HOSTED` for Russia. Do not launch Google Play. Use a separately
+  permitted hosted checkout only if the application supports it.
+- `GOOGLE_PLAY` for another valid ISO 3166-1 alpha-2 market. Offer only
+  products with a current Google Play price.
+- `null` for missing, invalid, superseded or failed reads, including the
+  five-second timeout. Disable new sales. Caller cancellation propagates.
+
+Resolve before showing offers and again before starting a purchase. If the
+decision changes, discard the selection and displayed prices. Never fall back
+to another provider. This method does not switch the registered adapter or
+change `VitrinaKit.purchaseCapability()`.
+
+For Google Play, use `VitrinaKit.getStorePrices(paywall)` with this same adapter.
+The guarded constructor requires the exact product and base plan in the latest
+successful query. A new query replaces the previous prices. A failed query,
+a non-Play decision, a disconnect or `close()` invalidates them. At presentation
+the adapter checks fresh product details against the quoted price, reads
+`BillingConfig` again and calls `isSaleAllowed` on the main thread immediately
+before launch. Compare the original account, foreground session and policy
+revision with their live values; deny expired or revoked sales. If a check fails,
+refresh offers before retrying. Do not reuse the previous decision.
+
+Already visible purchases, pending results, restore, resume and foreground
+recovery do not require a new-sale decision.
 
 ## Hosted checkout
 

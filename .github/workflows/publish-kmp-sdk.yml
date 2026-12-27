@@ -12,11 +12,15 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: sdk-publication
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Publish VitrinaKit KMP SDK
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 75
 
     steps:
       - name: Checkout

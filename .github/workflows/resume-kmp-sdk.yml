@@ -1,0 +1,56 @@
+name: Resume interrupted SDK publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing annotated SDK version (without v)
+        required: true
+        type: string
+      publication:
+        description: Only the incomplete publication
+        required: true
+        type: choice
+        options: [development, production]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: sdk-publication
+  cancel-in-progress: false
+
+jobs:
+  resume:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    env:
+      VERSION: ${{ inputs.version }}
+      PUBLICATION: ${{ inputs.publication }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Rebuild and verify the exact release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
+          tag="refs/tags/v$VERSION"
+          test "$(git cat-file -t "$tag")" = tag
+          git merge-base --is-ancestor "$tag^{commit}" origin/main
+          git worktree add --detach "$RUNNER_TEMP/release" "$tag^{commit}"
+          cd "$RUNNER_TEMP/release"
+          grep -Fx "version = \"$VERSION\"" build.gradle.kts
+          ./gradlew "-PvitrinaKitPublication=$PUBLICATION" verifyReleaseArtifacts
+      - name: Upload missing files without replacing any published bytes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/resume-publication.py "$RUNNER_TEMP/release/build/repository" "$VERSION" "$PUBLICATION" --upload

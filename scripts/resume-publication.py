@@ -114,6 +114,22 @@ def plan(root, version, publication):
     return missing
 
 
+def publish_missing(root, paths):
+    for path in paths:
+        key = path.relative_to(root).as_posix()
+        expected = path.read_bytes()
+        present = transfer(key)
+        if present is not None:
+            # GitHub Packages may generate checksum sidecars when it receives the primary file.
+            if path.suffix in CHECKSUMS and present.strip() == expected.strip():
+                continue
+            raise RuntimeError(f'Concurrent publication: {key}')
+        transfer(key, path)
+        if transfer(key) != expected:
+            raise RuntimeError(f'Read-back mismatch: {key}')
+        print(f'Published {key}', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repository', type=Path)
@@ -124,16 +140,8 @@ def main():
     root = args.repository / 'ru/vitrina'
     missing = plan(root, args.version, args.publication)
     print(f'{len(missing)} files missing', flush=True)
-    if not args.upload:
-        return
-    for path in missing:
-        key = path.relative_to(root).as_posix()
-        if transfer(key) is not None:
-            raise RuntimeError(f'Concurrent publication: {key}')
-        transfer(key, path)
-        if transfer(key) != path.read_bytes():
-            raise RuntimeError(f'Read-back mismatch: {key}')
-        print(f'Published {key}', flush=True)
+    if args.upload:
+        publish_missing(root, missing)
 
 
 if __name__ == '__main__':
